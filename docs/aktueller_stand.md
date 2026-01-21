@@ -29,7 +29,7 @@
 | `video_test.py` | ✅ Fertig | Video-Stream anzeigen |
 | `lidar_test.py` | ✅ Fertig | LIDAR-Daten empfangen |
 | `robot_tricks.py` | ✅ Fertig | Alle Tricks testen (Salto, Tanz, etc.) |
-| `simple_explorer.py` | ✅ Fertig | Farb-basierte Exploration (Fallback) |
+| `sam3_explorer.py` | ✅ Fertig | **SAM3 Natural Language Search** |
 | `explore.py` | ✅ Fertig | Basis Frontier Exploration |
 
 ### 4. Dependencies installiert ✅
@@ -40,17 +40,22 @@
 - `gradio` - GUI Framework
 - `modelscope` - Model Download (China-Mirror, schneller)
 
-### 5. SAM3 Model Download 🔄 (läuft)
-- Download von ModelScope gestartet
+### 5. SAM3 Model Download ✅ FERTIG
+- Download von ModelScope abgeschlossen
 - Dateien:
-  - `model.safetensors` (~3.2 GB)
-  - `sam3.pt` (~3.2 GB)
-  - Config-Dateien (~1 MB)
-- Ziel: `./models/facebook/sam3/`
+  - `model.safetensors` (3.2 GB)
+  - `sam3.pt` (3.2 GB)
+  - Config-Dateien
+- Location: `./models/facebook/sam3/`
 
-### 6. Placeholder Scripts erstellt ✅
-- `sam3_explorer.py` - Hauptscript (wartet auf SAM3)
-- `download_sam3.py` - Model-Download Script
+### 6. SAM3 Explorer fertig ✅
+- `sam3_explorer.py` - **HAUPTSCRIPT mit Natural Language Prompts**
+- Features:
+  - Text-Prompts: "dog", "red ball", "person", etc.
+  - SAM3 Segmentierung + Detection
+  - Frontier Exploration
+  - Object Tracking
+  - Auto Sit-Down + Photo
 
 ---
 
@@ -69,9 +74,8 @@ go2/
 ├── video_test.py            # Video-Test
 ├── lidar_test.py            # LIDAR-Test
 ├── robot_tricks.py          # Tricks-Demo
-├── simple_explorer.py       # Farb-Explorer (Fallback)
 ├── explore.py               # Basis-Exploration
-├── sam3_explorer.py         # SAM3 Explorer (Hauptziel)
+├── sam3_explorer.py         # **SAM3 Explorer (MAIN)**
 ├── download_sam3.py         # Model-Download
 ├── requirements_sam3.txt    # Dependencies
 ├── unitree_sdk/             # WebRTC SDK

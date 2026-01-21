@@ -1,194 +1,246 @@
-# SAM3 Object Explorer for Unitree GO2
-# Text-prompted object search with Frontier Exploration + Pursuit Mode
+# SAM3 Explorer for Unitree GO2
+# Natural Language Object Search with Frontier Exploration
+# 
+# Features:
+# - Text prompts: "dog", "red ball", "chair", "person", etc.
+# - SAM3 detection with segmentation masks
+# - Frontier exploration (systematic room scanning)
+# - Object tracking with memory
+# - Auto sit-down + photo when object found
 
 import asyncio
 import sys
 import os
 import threading
 import time
-import queue
+import cv2
 import numpy as np
-from datetime import datetime
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from collections import deque
-import cv2
+from datetime import datetime
+from pathlib import Path
 
-# Fix Windows encoding
+# Fix Windows console encoding
 if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     os.system('chcp 65001 >nul 2>&1')
 
-# Import robot SDK
+# Robot SDK
 from unitree_webrtc_connect.webrtc_driver import UnitreeWebRTCConnection, WebRTCConnectionMethod
 from unitree_webrtc_connect.constants import SPORT_CMD, RTC_TOPIC
 
-# Credentials
-SERIAL_NUMBER = "B42D4000O4SA3186"
-EMAIL = "steffan.wolter55@gmail.com"
-PASSWORD = "Test1234"
-
 # ============== Configuration ==============
 class Config:
-    # Movement speeds
-    MOVE_SPEED = 0.3        # m/s forward
-    TURN_SPEED = 0.5        # rad/s rotation
-    PURSUIT_SPEED = 0.25    # m/s when approaching object
+    # Robot credentials
+    SERIAL_NUMBER = "B42D4000O4SA3186"
+    EMAIL = "steffan.wolter55@gmail.com"
+    PASSWORD = "Test1234"
     
-    # Detection thresholds
-    SAM3_THRESHOLD = 0.4    # Confidence threshold for SAM3
-    CENTER_TOLERANCE = 80   # Pixels from center to consider "centered"
-    CLOSE_DISTANCE = 150    # BBox height to consider "close enough"
+    # SAM3 Model
+    MODEL_PATH = "./models/facebook/sam3"
+    DETECTION_THRESHOLD = 0.35
+    DETECTION_INTERVAL = 3  # Detect every N frames (CPU optimization)
     
-    # Exploration
-    SCAN_DURATION = 2.0     # Seconds to scan in each direction
-    FORWARD_DURATION = 1.5  # Seconds to move forward
+    # Movement
+    MOVE_SPEED = 0.3          # m/s forward
+    TURN_SPEED = 0.5          # rad/s rotation
+    PURSUIT_SPEED = 0.2       # m/s when approaching
     
-    # Photo save path
-    PHOTO_DIR = "captured_photos"
+    # Detection
+    CENTER_TOLERANCE = 100    # Pixels from center
+    CLOSE_ENOUGH_AREA = 20000 # BBox area threshold
+    
+    # Directories
+    PHOTO_DIR = Path("photos")
 
 
-class RobotMode(Enum):
-    IDLE = "Idle"
+class Mode(Enum):
+    IDLE = "Idle - Waiting"
     EXPLORING = "Frontier Exploration"
-    PURSUING = "Object Pursuit"
-    PHOTO = "Taking Photo"
+    PURSUING = "Pursuing Target"
+    PHOTOGRAPHING = "Taking Photo"
+    SUCCESS = "Mission Complete"
 
 
 @dataclass
-class DetectionResult:
+class Detection:
     found: bool = False
-    bbox: tuple = None      # (x1, y1, x2, y2)
-    center: tuple = None    # (cx, cy)
+    bbox: tuple = None       # (x1, y1, x2, y2)
+    center: tuple = None     # (cx, cy)
+    area: float = 0.0
     score: float = 0.0
     mask: np.ndarray = None
+    prompt: str = ""
 
 
+# ============== SAM3 Detector ==============
 class SAM3Detector:
-    """SAM3-based object detection with text prompts"""
+    """SAM3-based object detection with natural language prompts"""
     
     def __init__(self):
         self.model = None
         self.processor = None
         self.device = None
-        self.current_prompt = ""
         self.initialized = False
+        self.current_prompt = ""
         
     def initialize(self):
-        """Load SAM3 model (lazy loading)"""
+        """Load SAM3 model from local path"""
         if self.initialized:
             return True
             
-        try:
-            print("[SAM3] Loading model...")
-            import torch
-            from transformers import Sam3Processor, Sam3Model
-            
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-            print(f"[SAM3] Using device: {self.device}")
-            
-            self.model = Sam3Model.from_pretrained("facebook/sam3").to(self.device)
-            self.processor = Sam3Processor.from_pretrained("facebook/sam3")
-            
-            self.initialized = True
-            print("[SAM3] Model loaded successfully!")
-            return True
-            
-        except ImportError:
-            print("[SAM3] transformers not found. Install: pip install transformers torch")
-            return False
-        except Exception as e:
-            print(f"[SAM3] Error loading model: {e}")
-            return False
-    
-    def detect(self, frame: np.ndarray, prompt: str) -> DetectionResult:
-        """Detect object in frame using text prompt"""
-        if not self.initialized or not prompt:
-            return DetectionResult()
+        print("\n[SAM3] Loading model from local cache...")
+        print(f"[SAM3] Path: {Config.MODEL_PATH}")
         
         try:
             import torch
             from PIL import Image
             
-            # Convert BGR to RGB PIL Image
+            # Determine device
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            print(f"[SAM3] Device: {self.device}")
+            
+            if self.device == "cpu":
+                print("[SAM3] WARNING: Running on CPU - detection will be slower")
+                print("[SAM3] Consider reducing DETECTION_INTERVAL for better performance")
+            
+            # Try loading from ModelScope cache
+            try:
+                from modelscope import AutoModelForImageSegmentation, AutoProcessor
+                self.model = AutoModelForImageSegmentation.from_pretrained(
+                    Config.MODEL_PATH, 
+                    trust_remote_code=True
+                ).to(self.device)
+                self.processor = AutoProcessor.from_pretrained(
+                    Config.MODEL_PATH,
+                    trust_remote_code=True
+                )
+            except Exception as e1:
+                print(f"[SAM3] ModelScope load failed: {e1}")
+                # Fallback to transformers
+                try:
+                    from transformers import AutoModelForImageSegmentation, AutoProcessor
+                    self.model = AutoModelForImageSegmentation.from_pretrained(
+                        Config.MODEL_PATH
+                    ).to(self.device)
+                    self.processor = AutoProcessor.from_pretrained(Config.MODEL_PATH)
+                except Exception as e2:
+                    print(f"[SAM3] Transformers load failed: {e2}")
+                    # Last resort: try Sam2 as fallback
+                    from transformers import Sam2Processor, Sam2Model
+                    print("[SAM3] Falling back to SAM2...")
+                    self.model = Sam2Model.from_pretrained("facebook/sam2-hiera-large").to(self.device)
+                    self.processor = Sam2Processor.from_pretrained("facebook/sam2-hiera-large")
+            
+            self.model.eval()
+            self.initialized = True
+            print("[SAM3] Model loaded successfully!")
+            return True
+            
+        except Exception as e:
+            print(f"[SAM3] ERROR: {e}")
+            print("[SAM3] Make sure SAM3 was downloaded correctly")
+            return False
+    
+    def detect(self, frame: np.ndarray, prompt: str) -> Detection:
+        """Detect object in frame using text prompt"""
+        if not self.initialized or not prompt:
+            return Detection()
+        
+        self.current_prompt = prompt
+        
+        try:
+            import torch
+            from PIL import Image
+            
+            # Convert BGR (OpenCV) to RGB PIL Image
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_image = Image.fromarray(rgb_frame)
             
             # Process with SAM3
             inputs = self.processor(
-                images=pil_image, 
-                text=prompt, 
+                images=pil_image,
+                text=prompt,
                 return_tensors="pt"
             ).to(self.device)
             
             with torch.no_grad():
                 outputs = self.model(**inputs)
             
-            # Post-process
+            # Post-process results
             results = self.processor.post_process_instance_segmentation(
                 outputs,
-                threshold=Config.SAM3_THRESHOLD,
+                threshold=Config.DETECTION_THRESHOLD,
                 mask_threshold=0.5,
-                target_sizes=inputs.get("original_sizes").tolist()
+                target_sizes=[pil_image.size[::-1]]  # (height, width)
             )[0]
             
-            if len(results['masks']) > 0:
+            # Check if anything found
+            if len(results.get('masks', [])) > 0:
                 # Get best detection (highest score)
-                best_idx = results['scores'].argmax().item()
+                scores = results['scores']
+                best_idx = scores.argmax().item()
+                
                 mask = results['masks'][best_idx].cpu().numpy()
-                box = results['boxes'][best_idx].cpu().numpy()  # x1, y1, x2, y2
-                score = results['scores'][best_idx].item()
+                box = results['boxes'][best_idx].cpu().numpy()
+                score = scores[best_idx].item()
                 
                 x1, y1, x2, y2 = map(int, box)
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                area = (x2 - x1) * (y2 - y1)
                 
-                return DetectionResult(
+                return Detection(
                     found=True,
                     bbox=(x1, y1, x2, y2),
                     center=(cx, cy),
+                    area=area,
                     score=score,
-                    mask=mask
+                    mask=mask.astype(np.uint8) if mask is not None else None,
+                    prompt=prompt
                 )
             
-            return DetectionResult()
+            return Detection(prompt=prompt)
             
         except Exception as e:
             print(f"[SAM3] Detection error: {e}")
-            return DetectionResult()
+            return Detection(prompt=prompt)
 
 
+# ============== Frontier Explorer ==============
 class FrontierExplorer:
-    """Efficient room exploration using frontier-based approach"""
+    """Systematic room exploration"""
     
     def __init__(self):
-        # Exploration pattern: systematic scanning
-        self.scan_pattern = deque([
-            ('scan_left', 1.5),      # Scan left
-            ('scan_right', 3.0),     # Scan right (past center)
-            ('scan_center', 1.5),    # Return to center
-            ('forward', 1.5),        # Move forward
-            ('scan_left', 1.0),      # Quick left check
-            ('scan_right', 2.0),     # Quick right check
-            ('forward', 2.0),        # Move forward more
+        self.step = 0
+        self.pattern = deque([
+            # Scan pattern: look around, then move forward
+            ('scan_left', 1.2),
+            ('scan_right', 2.4),
+            ('scan_center', 1.2),
+            ('forward', 2.0),
+            ('scan_left', 0.8),
+            ('scan_right', 1.6),
+            ('forward', 2.5),
+            ('scan_left', 1.0),
+            ('scan_right', 2.0),
+            ('forward', 1.5),
         ])
-        self.current_step = 0
-        self.total_steps = 0
         
     def get_next_action(self) -> tuple:
-        """Get next exploration action: (action_type, duration)"""
-        action = self.scan_pattern[0]
-        self.scan_pattern.rotate(-1)
-        self.current_step += 1
-        self.total_steps += 1
+        """Get next exploration action"""
+        action = self.pattern[0]
+        self.pattern.rotate(-1)
+        self.step += 1
         return action
     
     def reset(self):
-        """Reset exploration state"""
-        self.current_step = 0
+        self.step = 0
 
 
-class GO2Controller:
-    """Main robot controller with exploration and pursuit"""
+# ============== Main Controller ==============
+class GO2SAM3Explorer:
+    """Main robot controller with SAM3 detection"""
     
     def __init__(self):
         self.conn = None
@@ -196,130 +248,69 @@ class GO2Controller:
         self.explorer = FrontierExplorer()
         
         # State
-        self.mode = RobotMode.IDLE
-        self.current_prompt = ""
-        self.exploration_enabled = False
-        self.is_connected = False
+        self.mode = Mode.IDLE
+        self.prompt = ""
+        self.exploring = False
+        self.running = False
+        self.connected = False
         
         # Video
-        self.current_frame = None
+        self.frame = None
         self.frame_lock = threading.Lock()
+        self.frame_count = 0
         
         # Detection
-        self.last_detection = DetectionResult()
-        self.tracking_history = deque(maxlen=10)
+        self.detection = Detection()
+        self.tracking_history = deque(maxlen=15)
         
-        # Async loop
-        self.loop = None
-        self.running = False
+        # Results
+        self.found_photos = []
         
-        # Photo directory
-        os.makedirs(Config.PHOTO_DIR, exist_ok=True)
+        # Create photo directory
+        Config.PHOTO_DIR.mkdir(exist_ok=True)
         
     async def connect(self):
-        """Connect to robot"""
-        print(f"[Robot] Connecting to {SERIAL_NUMBER}...")
+        """Connect to robot via WebRTC"""
+        print(f"\n[Robot] Connecting to {Config.SERIAL_NUMBER}...")
         
         self.conn = UnitreeWebRTCConnection(
             WebRTCConnectionMethod.Remote,
-            serialNumber=SERIAL_NUMBER,
-            username=EMAIL,
-            password=PASSWORD
+            serialNumber=Config.SERIAL_NUMBER,
+            username=Config.EMAIL,
+            password=Config.PASSWORD
         )
         
         await self.conn.connect()
-        self.is_connected = True
+        self.connected = True
         print("[Robot] Connected!")
         
         # Setup video callback
-        self.conn.video.add_track_callback(self._video_callback)
+        self.conn.video.add_track_callback(self._on_video_frame)
         
         # Enable obstacle avoidance
         self.conn.datachannel.pub_sub.publish_without_callback(
             RTC_TOPIC["OBSTACLES_AVOID"],
             {"api_id": 1001, "parameter": {"enable": True}}
         )
+        print("[Robot] Obstacle avoidance enabled")
         
-        return True
-    
-    async def _video_callback(self, track):
+    async def _on_video_frame(self, track):
         """Handle incoming video frames"""
         while self.running:
             try:
                 frame = await track.recv()
                 img = frame.to_ndarray(format="bgr24")
-                
                 with self.frame_lock:
-                    self.current_frame = img.copy()
-                    
+                    self.frame = img.copy()
+                    self.frame_count += 1
             except Exception as e:
                 if self.running:
                     print(f"[Video] Error: {e}")
                 break
-    
-    def get_frame_with_overlay(self) -> np.ndarray:
-        """Get current frame with detection overlay"""
-        with self.frame_lock:
-            if self.current_frame is None:
-                # Return placeholder
-                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
-                cv2.putText(placeholder, "Waiting for video...", (180, 240),
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-                return placeholder
-            
-            frame = self.current_frame.copy()
-        
-        h, w = frame.shape[:2]
-        
-        # Draw detection if found
-        if self.last_detection.found:
-            x1, y1, x2, y2 = self.last_detection.bbox
-            cx, cy = self.last_detection.center
-            
-            # Bounding box
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
-            
-            # Center point
-            cv2.circle(frame, (cx, cy), 8, (0, 0, 255), -1)
-            
-            # Label
-            label = f"{self.current_prompt}: {self.last_detection.score:.2f}"
-            cv2.putText(frame, label, (x1, y1 - 10),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-            
-            # Draw mask overlay if available
-            if self.last_detection.mask is not None:
-                mask = self.last_detection.mask.astype(np.uint8)
-                if mask.shape[:2] == frame.shape[:2]:
-                    overlay = frame.copy()
-                    overlay[mask > 0] = [0, 255, 0]
-                    frame = cv2.addWeighted(frame, 0.7, overlay, 0.3, 0)
-        
-        # Draw center crosshair
-        cv2.line(frame, (w//2 - 30, h//2), (w//2 + 30, h//2), (255, 255, 0), 2)
-        cv2.line(frame, (w//2, h//2 - 30), (w//2, h//2 + 30), (255, 255, 0), 2)
-        
-        # Mode indicator
-        mode_color = {
-            RobotMode.IDLE: (128, 128, 128),
-            RobotMode.EXPLORING: (0, 165, 255),
-            RobotMode.PURSUING: (0, 255, 0),
-            RobotMode.PHOTO: (255, 0, 255)
-        }
-        cv2.rectangle(frame, (10, 10), (300, 50), mode_color[self.mode], -1)
-        cv2.putText(frame, f"Mode: {self.mode.value}", (20, 38),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        
-        # Prompt indicator
-        if self.current_prompt:
-            cv2.putText(frame, f"Searching: {self.current_prompt}", (10, h - 20),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        
-        return frame
-    
+                
     async def move(self, x=0, y=0, z=0, duration=0.5):
         """Send movement command"""
-        if not self.is_connected:
+        if not self.connected:
             return
             
         await self.conn.datachannel.pub_sub.publish_request_new(
@@ -333,69 +324,104 @@ class GO2Controller:
             RTC_TOPIC["SPORT_MOD"],
             {"api_id": SPORT_CMD["Move"], "parameter": {"x": 0, "y": 0, "z": 0}}
         )
-    
+        
     async def stand_up(self):
-        """Make robot stand up"""
+        """Make robot stand"""
         await self.conn.datachannel.pub_sub.publish_request_new(
             RTC_TOPIC["SPORT_MOD"],
             {"api_id": SPORT_CMD["StandUp"]}
         )
-        await asyncio.sleep(1)
-    
+        await asyncio.sleep(1.5)
+        
     async def sit_down(self):
-        """Make robot sit down"""
+        """Make robot sit"""
         await self.conn.datachannel.pub_sub.publish_request_new(
             RTC_TOPIC["SPORT_MOD"],
             {"api_id": SPORT_CMD["StandDown"]}
         )
-        await asyncio.sleep(1)
-    
+        await asyncio.sleep(1.5)
+        
     async def take_photo(self) -> str:
         """Capture and save photo"""
         with self.frame_lock:
-            if self.current_frame is None:
+            if self.frame is None:
                 return None
-            frame = self.current_frame.copy()
+            frame = self.frame.copy()
         
+        # Save with timestamp and prompt
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{Config.PHOTO_DIR}/photo_{self.current_prompt}_{timestamp}.jpg"
-        cv2.imwrite(filename, frame)
+        safe_prompt = "".join(c if c.isalnum() else "_" for c in self.prompt)
+        filename = Config.PHOTO_DIR / f"found_{safe_prompt}_{timestamp}.jpg"
+        
+        # Draw detection on photo
+        if self.detection.found and self.detection.bbox:
+            x1, y1, x2, y2 = self.detection.bbox
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+            cv2.putText(frame, f"{self.prompt} ({self.detection.score:.2f})", 
+                       (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        
+        cv2.imwrite(str(filename), frame)
+        self.found_photos.append(str(filename))
         print(f"[Photo] Saved: {filename}")
-        return filename
-    
+        return str(filename)
+        
+    def set_prompt(self, prompt: str):
+        """Set search prompt"""
+        self.prompt = prompt.strip()
+        self.detection = Detection()
+        self.tracking_history.clear()
+        print(f"[Search] Now looking for: '{self.prompt}'")
+        
+    async def run_detection(self):
+        """Run SAM3 detection on current frame"""
+        if not self.prompt:
+            return
+            
+        with self.frame_lock:
+            if self.frame is None:
+                return
+            frame = self.frame.copy()
+        
+        # Only detect every N frames (performance)
+        if self.frame_count % Config.DETECTION_INTERVAL != 0:
+            return
+            
+        self.detection = self.detector.detect(frame, self.prompt)
+        
+        if self.detection.found:
+            self.tracking_history.append(self.detection)
+            
     async def exploration_loop(self):
         """Main exploration loop"""
-        print("[Exploration] Starting frontier exploration...")
+        print("\n" + "=" * 50)
+        print(f"STARTING EXPLORATION - Looking for: '{self.prompt}'")
+        print("=" * 50)
         
-        while self.running and self.exploration_enabled:
-            # Check for object
-            if self.current_frame is not None and self.current_prompt:
-                with self.frame_lock:
-                    frame = self.current_frame.copy()
-                
-                # Detect object
-                detection = self.detector.detect(frame, self.current_prompt)
-                self.last_detection = detection
-                
-                if detection.found:
-                    print(f"[Detection] Found '{self.current_prompt}'! Score: {detection.score:.2f}")
-                    self.tracking_history.append(detection)
-                    
-                    # Switch to pursuit mode
-                    self.mode = RobotMode.PURSUING
-                    await self.pursuit_mode()
-                    
-                    # After pursuit, check if still exploring
-                    if not self.exploration_enabled:
-                        break
-                    self.mode = RobotMode.EXPLORING
-                    continue
+        self.mode = Mode.EXPLORING
+        self.explorer.reset()
+        
+        while self.exploring and self.running:
+            # Run detection
+            await self.run_detection()
             
-            # No object found - continue exploration
-            self.mode = RobotMode.EXPLORING
+            if self.detection.found:
+                print(f"\n[!] FOUND '{self.prompt}'! Score: {self.detection.score:.2f}")
+                
+                # Switch to pursuit
+                self.mode = Mode.PURSUING
+                await self.pursuit_loop()
+                
+                # Check if mission complete
+                if self.mode == Mode.SUCCESS:
+                    break
+                    
+                # Continue exploring if lost
+                self.mode = Mode.EXPLORING
+                continue
+            
+            # Execute exploration action
             action, duration = self.explorer.get_next_action()
-            
-            print(f"[Exploration] Step {self.explorer.total_steps}: {action} ({duration}s)")
+            print(f"[Explore] Step {self.explorer.step}: {action} ({duration:.1f}s)")
             
             if action == 'forward':
                 await self.move(x=Config.MOVE_SPEED, duration=duration)
@@ -405,270 +431,245 @@ class GO2Controller:
                 await self.move(z=-Config.TURN_SPEED, duration=duration)
             elif action == 'scan_center':
                 await self.move(z=-Config.TURN_SPEED, duration=duration)
+                
+            await asyncio.sleep(0.2)
             
-            await asyncio.sleep(0.3)  # Brief pause between actions
+        self.mode = Mode.IDLE
+        print("\n[Explore] Stopped")
         
-        self.mode = RobotMode.IDLE
-        print("[Exploration] Stopped")
-    
-    async def pursuit_mode(self):
-        """Pursue detected object until close, then sit and photo"""
-        print("[Pursuit] Approaching object...")
+    async def pursuit_loop(self):
+        """Pursue detected object until close enough"""
+        print("[Pursuit] Approaching target...")
         
-        max_pursuit_steps = 50
-        steps = 0
+        lost_count = 0
+        max_lost = 10
         
-        while self.running and steps < max_pursuit_steps:
-            steps += 1
+        for step in range(100):  # Max pursuit steps
+            await self.run_detection()
             
-            # Get latest detection
-            if self.current_frame is not None:
-                with self.frame_lock:
-                    frame = self.current_frame.copy()
+            if not self.detection.found:
+                lost_count += 1
+                print(f"[Pursuit] Lost target... ({lost_count}/{max_lost})")
                 
-                detection = self.detector.detect(frame, self.current_prompt)
-                self.last_detection = detection
-                
-                if not detection.found:
-                    # Lost object - try to recover using tracking history
-                    if len(self.tracking_history) > 0:
-                        last_known = self.tracking_history[-1]
-                        h, w = frame.shape[:2]
-                        
-                        # Turn towards last known position
-                        if last_known.center[0] < w // 3:
-                            await self.move(z=Config.TURN_SPEED * 0.5, duration=0.3)
-                        elif last_known.center[0] > 2 * w // 3:
-                            await self.move(z=-Config.TURN_SPEED * 0.5, duration=0.3)
-                        continue
-                    else:
-                        print("[Pursuit] Lost object, returning to exploration")
-                        return
-                
-                self.tracking_history.append(detection)
-                
-                h, w = frame.shape[:2]
-                cx, cy = detection.center
-                x1, y1, x2, y2 = detection.bbox
-                bbox_height = y2 - y1
-                
-                # Check if close enough
-                if bbox_height > Config.CLOSE_DISTANCE:
-                    print("[Pursuit] Close enough! Taking photo...")
-                    self.mode = RobotMode.PHOTO
-                    
-                    # Sit down
-                    await self.sit_down()
-                    await asyncio.sleep(0.5)
-                    
-                    # Take photo
-                    photo_path = await self.take_photo()
-                    
-                    print(f"[Pursuit] Mission complete! Photo: {photo_path}")
-                    
-                    # Disable exploration after success
-                    self.exploration_enabled = False
+                if lost_count >= max_lost:
+                    print("[Pursuit] Target lost, returning to exploration")
                     return
+                    
+                # Try to recover using tracking history
+                if self.tracking_history:
+                    last = self.tracking_history[-1]
+                    if last.center:
+                        # Turn towards last known position
+                        frame_w = 640
+                        if last.center[0] < frame_w // 3:
+                            await self.move(z=Config.TURN_SPEED * 0.5, duration=0.3)
+                        elif last.center[0] > 2 * frame_w // 3:
+                            await self.move(z=-Config.TURN_SPEED * 0.5, duration=0.3)
+                continue
                 
-                # Calculate movement
-                center_offset = cx - (w // 2)
-                
-                # Turn to center object
-                if abs(center_offset) > Config.CENTER_TOLERANCE:
-                    turn = -Config.TURN_SPEED * 0.3 * (1 if center_offset > 0 else -1)
-                    await self.move(z=turn, duration=0.3)
-                else:
-                    # Move forward
-                    await self.move(x=Config.PURSUIT_SPEED, duration=0.5)
+            lost_count = 0
             
+            # Check if close enough
+            if self.detection.area >= Config.CLOSE_ENOUGH_AREA:
+                print(f"\n[Pursuit] Close enough! (area={self.detection.area:.0f})")
+                await self.photograph_target()
+                return
+                
+            # Center object in frame
+            frame_w = 640
+            cx = self.detection.center[0]
+            offset = cx - (frame_w // 2)
+            
+            if abs(offset) > Config.CENTER_TOLERANCE:
+                # Turn to center
+                turn = -Config.TURN_SPEED * 0.4 * (1 if offset > 0 else -1)
+                await self.move(z=turn, duration=0.25)
+            else:
+                # Move forward
+                await self.move(x=Config.PURSUIT_SPEED, duration=0.4)
+                
             await asyncio.sleep(0.1)
-        
-        print("[Pursuit] Max steps reached")
-    
-    def set_prompt(self, prompt: str):
-        """Update search prompt"""
-        self.current_prompt = prompt.strip()
-        self.last_detection = DetectionResult()
-        self.tracking_history.clear()
-        print(f"[Prompt] Now searching for: '{self.current_prompt}'")
-    
-    def toggle_exploration(self, enabled: bool):
-        """Toggle exploration mode"""
-        self.exploration_enabled = enabled
-        
-        if enabled:
-            print("[Mode] Exploration ENABLED")
-            if self.loop:
-                asyncio.run_coroutine_threadsafe(self.stand_up(), self.loop)
-                asyncio.run_coroutine_threadsafe(self.exploration_loop(), self.loop)
-        else:
-            print("[Mode] Exploration DISABLED")
-            if self.loop:
-                asyncio.run_coroutine_threadsafe(self.sit_down(), self.loop)
-            self.mode = RobotMode.IDLE
-
-
-# ============== GUI with Gradio ==============
-def create_gui(controller: GO2Controller):
-    """Create Gradio interface"""
-    try:
-        import gradio as gr
-    except ImportError:
-        print("Gradio not installed. Run: pip install gradio")
-        return None
-    
-    def update_frame():
-        return controller.get_frame_with_overlay()
-    
-    def update_prompt(prompt):
-        controller.set_prompt(prompt)
-        return f"Searching for: {prompt}"
-    
-    def toggle_explore(enabled):
-        controller.toggle_exploration(enabled)
-        return f"Exploration: {'ON' if enabled else 'OFF'}"
-    
-    def get_status():
-        return f"""
-        **Mode:** {controller.mode.value}
-        **Prompt:** {controller.current_prompt or 'None'}
-        **Connected:** {controller.is_connected}
-        **Detection:** {'Yes' if controller.last_detection.found else 'No'}
-        """
-    
-    # Build UI
-    with gr.Blocks(title="GO2 SAM3 Explorer", theme=gr.themes.Soft()) as demo:
-        gr.Markdown("# Unitree GO2 - SAM3 Object Explorer")
-        gr.Markdown("Search for any object using text prompts with SAM3 AI")
-        
-        with gr.Row():
-            with gr.Column(scale=2):
-                video_output = gr.Image(
-                    label="Live Camera Feed",
-                    type="numpy",
-                    every=0.1
-                )
-                video_output.change(fn=update_frame, outputs=video_output)
             
-            with gr.Column(scale=1):
-                gr.Markdown("### Controls")
-                
-                prompt_input = gr.Textbox(
-                    label="Search Prompt",
-                    placeholder="e.g., 'red ball', 'chair', 'person'",
-                    lines=1
-                )
-                prompt_btn = gr.Button("Set Search Target", variant="primary")
-                prompt_status = gr.Textbox(label="Current Target", interactive=False)
-                
-                gr.Markdown("---")
-                
-                explore_toggle = gr.Checkbox(
-                    label="Enable Frontier Exploration",
-                    value=False
-                )
-                explore_status = gr.Textbox(label="Exploration Status", interactive=False)
-                
-                gr.Markdown("---")
-                
-                status_display = gr.Markdown(label="Status")
-                refresh_btn = gr.Button("Refresh Status")
+    async def photograph_target(self):
+        """Sit down and photograph the found object"""
+        self.mode = Mode.PHOTOGRAPHING
+        print("\n[Photo] Sitting down to photograph...")
         
-        # Event handlers
-        prompt_btn.click(fn=update_prompt, inputs=prompt_input, outputs=prompt_status)
-        prompt_input.submit(fn=update_prompt, inputs=prompt_input, outputs=prompt_status)
-        explore_toggle.change(fn=toggle_explore, inputs=explore_toggle, outputs=explore_status)
-        refresh_btn.click(fn=get_status, outputs=status_display)
+        await self.sit_down()
+        await asyncio.sleep(0.5)
         
-        # Auto-refresh video
-        demo.load(fn=update_frame, outputs=video_output, every=0.15)
-        demo.load(fn=get_status, outputs=status_display, every=1.0)
+        photo_path = await self.take_photo()
+        
+        self.mode = Mode.SUCCESS
+        self.exploring = False
+        
+        print("\n" + "=" * 50)
+        print(f"SUCCESS! Found '{self.prompt}'")
+        print(f"Photo saved: {photo_path}")
+        print("=" * 50)
+        
+    def get_display_frame(self) -> np.ndarray:
+        """Get frame with overlay for display"""
+        with self.frame_lock:
+            if self.frame is None:
+                # Placeholder
+                img = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(img, "Waiting for video...", (180, 240),
+                           cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+                return img
+            frame = self.frame.copy()
+            
+        h, w = frame.shape[:2]
+        
+        # Draw detection
+        if self.detection.found:
+            x1, y1, x2, y2 = self.detection.bbox
+            
+            # Bounding box
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+            
+            # Center point
+            cv2.circle(frame, self.detection.center, 8, (0, 0, 255), -1)
+            
+            # Label with score
+            label = f"{self.prompt}: {self.detection.score:.2f}"
+            cv2.putText(frame, label, (x1, y1 - 15),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            
+            # Mask overlay
+            if self.detection.mask is not None:
+                mask = self.detection.mask
+                if mask.shape[:2] == frame.shape[:2]:
+                    overlay = frame.copy()
+                    overlay[mask > 0] = [0, 200, 0]
+                    frame = cv2.addWeighted(frame, 0.7, overlay, 0.3, 0)
+        
+        # Center crosshair
+        cv2.line(frame, (w//2 - 30, h//2), (w//2 + 30, h//2), (255, 255, 0), 2)
+        cv2.line(frame, (w//2, h//2 - 30), (w//2, h//2 + 30), (255, 255, 0), 2)
+        
+        # Mode indicator
+        mode_colors = {
+            Mode.IDLE: (128, 128, 128),
+            Mode.EXPLORING: (0, 165, 255),
+            Mode.PURSUING: (0, 255, 255),
+            Mode.PHOTOGRAPHING: (255, 0, 255),
+            Mode.SUCCESS: (0, 255, 0)
+        }
+        color = mode_colors.get(self.mode, (128, 128, 128))
+        cv2.rectangle(frame, (10, 10), (350, 45), color, -1)
+        cv2.putText(frame, self.mode.value, (20, 35),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        
+        # Prompt
+        if self.prompt:
+            cv2.putText(frame, f"Searching: {self.prompt}", (10, h - 15),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        
+        return frame
+        
+    def display_loop(self):
+        """OpenCV display loop (runs in separate thread)"""
+        print("\n[Display] Press 'q' to quit")
+        
+        while self.running:
+            frame = self.get_display_frame()
+            cv2.imshow("GO2 SAM3 Explorer", frame)
+            
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                self.running = False
+                break
+                
+        cv2.destroyAllWindows()
+
+
+# ============== Main ==============
+async def main():
+    print("=" * 60)
+    print("  GO2 SAM3 EXPLORER - Natural Language Object Search")
+    print("=" * 60)
     
-    return demo
-
-
-async def main_async(controller: GO2Controller):
-    """Async main loop"""
-    controller.loop = asyncio.get_event_loop()
-    controller.running = True
+    explorer = GO2SAM3Explorer()
+    explorer.running = True
     
     # Initialize SAM3
-    print("\n[Init] Loading SAM3 model...")
-    if not controller.detector.initialize():
-        print("[Warning] SAM3 not loaded - detection disabled")
-    
-    # Connect to robot
-    await controller.connect()
-    
-    # Keep running
-    while controller.running:
-        await asyncio.sleep(1)
-
-
-def run_async_loop(controller: GO2Controller):
-    """Run async loop in background thread"""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(main_async(controller))
-
-
-def main():
-    print("=" * 60)
-    print("  Unitree GO2 - SAM3 Object Explorer")
-    print("=" * 60)
-    print("\nStarting up...")
-    
-    # Create controller
-    controller = GO2Controller()
-    
-    # Start async loop in background
-    async_thread = threading.Thread(target=run_async_loop, args=(controller,), daemon=True)
-    async_thread.start()
-    
-    # Wait for connection
-    print("[Init] Waiting for robot connection...")
-    for _ in range(30):
-        if controller.is_connected:
-            break
-        time.sleep(1)
-    
-    if not controller.is_connected:
-        print("[Error] Could not connect to robot!")
+    if not explorer.detector.initialize():
+        print("\n[ERROR] SAM3 failed to load. Exiting.")
         return
     
-    # Create and launch GUI
-    print("[Init] Starting GUI...")
-    demo = create_gui(controller)
+    # Connect to robot
+    await explorer.connect()
+    await explorer.stand_up()
     
-    if demo:
-        demo.launch(
-            server_name="0.0.0.0",
-            server_port=7860,
-            share=False,
-            inbrowser=True
-        )
-    else:
-        # Fallback: simple CLI mode
-        print("\n[CLI Mode] GUI not available")
-        print("Commands: prompt <text>, explore on/off, quit")
-        
-        while True:
-            try:
-                cmd = input("> ").strip().lower()
-                if cmd.startswith("prompt "):
-                    controller.set_prompt(cmd[7:])
-                elif cmd == "explore on":
-                    controller.toggle_exploration(True)
-                elif cmd == "explore off":
-                    controller.toggle_exploration(False)
-                elif cmd == "quit":
-                    break
-            except KeyboardInterrupt:
+    # Start display thread
+    display_thread = threading.Thread(target=explorer.display_loop, daemon=True)
+    display_thread.start()
+    
+    # Print commands
+    print("\n" + "-" * 40)
+    print("COMMANDS:")
+    print("  search <prompt>  - Set search target (e.g., 'search dog')")
+    print("  start            - Start exploration")
+    print("  stop             - Stop exploration")
+    print("  photo            - Take photo now")
+    print("  stand / sit      - Stand up / Sit down")
+    print("  quit             - Exit program")
+    print("-" * 40 + "\n")
+    
+    # Command loop
+    while explorer.running:
+        try:
+            cmd = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: input("> ").strip()
+            )
+            
+            cmd_lower = cmd.lower()
+            
+            if cmd_lower.startswith("search "):
+                prompt = cmd[7:].strip()
+                explorer.set_prompt(prompt)
+                
+            elif cmd_lower == "start":
+                if not explorer.prompt:
+                    print("Set a search target first! Example: search red ball")
+                else:
+                    explorer.exploring = True
+                    asyncio.create_task(explorer.exploration_loop())
+                    
+            elif cmd_lower == "stop":
+                explorer.exploring = False
+                explorer.mode = Mode.IDLE
+                print("Stopping...")
+                
+            elif cmd_lower == "photo":
+                await explorer.take_photo()
+                
+            elif cmd_lower == "stand":
+                await explorer.stand_up()
+                
+            elif cmd_lower == "sit":
+                await explorer.sit_down()
+                
+            elif cmd_lower == "quit":
+                explorer.running = False
                 break
-    
-    controller.running = False
+                
+            elif cmd_lower:
+                print(f"Unknown command: {cmd}")
+                
+        except KeyboardInterrupt:
+            break
+            
+    # Cleanup
+    explorer.exploring = False
+    await explorer.sit_down()
     print("\nGoodbye!")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nExited.")
+        sys.exit(0)
