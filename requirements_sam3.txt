@@ -1,0 +1,22 @@
+# SAM3 Explorer Dependencies
+# Install with: pip install -r requirements_sam3.txt
+
+# Core
+torch>=2.0.0
+torchvision>=0.15.0
+transformers>=4.40.0
+
+# GUI
+gradio>=4.0.0
+
+# Vision
+opencv-python>=4.8.0
+Pillow>=10.0.0
+numpy>=1.24.0
+
+# Robot SDK (already installed)
+aiortc>=1.6.0
+requests>=2.31.0
+
+# Optional: CUDA for faster inference
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
