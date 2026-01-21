@@ -1,12 +1,44 @@
-python/.env
-*.egg-info
-__pycache__
-python/go2-webrtc-env
-*.bin
-*venv*
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+.venv/
 
-server.crt
-server.key
-example.bin
-javascript/assets/tmp/
+# Models (zu groß für Git)
+models/
+*.pt
+*.safetensors
+*.bin
+*.onnx
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
 .DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Photos (user data)
+photos/
+captured_photos/
+
+# Temp
+*.tmp
+*.temp
+
+# Node (falls JS genutzt wird)
+node_modules/
+
+# Jupyter
+.ipynb_checkpoints/
